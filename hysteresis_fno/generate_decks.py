@@ -50,7 +50,32 @@ PORO_CLIP = (0.001, 0.25)
 PERM_CLIP_MD = (0.0, 1000.0)
 
 # --- quality tiers (shared by ALL tiers; boxes sampled uniformly) -----------
-TIERS = {   # mean_poro box, std_poro box, effective grain-diameter box (um)
+# Reservoir-quality tiers: mean_poro box, std_poro box, grain-diameter box (um).
+#
+# TIERS_V1 is the original ensemble, kept so the published decks stay
+# reproducible. Its mid and high tiers overlap by 75 % in mean porosity
+# (0.130-0.150 against 0.135-0.155), so the "P10/P50/P90" labelling implies far
+# more ensemble spread than the decks actually contain, and the mid/high
+# realizations are close to interchangeable.
+TIERS_V1 = {
+    "P10": dict(mean_poro=(0.100, 0.120), std_poro=(0.025, 0.035), grain_um=(70.0, 90.0)),
+    "P50": dict(mean_poro=(0.130, 0.150), std_poro=(0.030, 0.040), grain_um=(85.0, 105.0)),
+    "P90": dict(mean_poro=(0.135, 0.155), std_poro=(0.030, 0.040), grain_um=(87.0, 107.0)),
+}
+
+# TIERS_V2 separates the three tiers so they describe genuinely different
+# reservoir quality: the boxes no longer overlap, and the grain-size ladder
+# widens the permeability contrast that Kozeny-Carman produces from them. Use
+# this for any new ensemble; it is what makes a low/mid/high comparison mean
+# something. (These are still three parameter presets, not percentiles of a
+# distribution - name them low/mid/high in text, not P10/P50/P90.)
+TIERS_V2 = {
+    "P10": dict(mean_poro=(0.075, 0.105), std_poro=(0.022, 0.032), grain_um=(55.0, 78.0)),
+    "P50": dict(mean_poro=(0.125, 0.155), std_poro=(0.030, 0.040), grain_um=(85.0, 108.0)),
+    "P90": dict(mean_poro=(0.175, 0.205), std_poro=(0.035, 0.048), grain_um=(115.0, 140.0)),
+}
+
+TIERS = {   # active tier set; switch with --tiers v2
     "P10": dict(mean_poro=(0.100, 0.120), std_poro=(0.025, 0.035), grain_um=(70.0, 90.0)),
     "P50": dict(mean_poro=(0.130, 0.150), std_poro=(0.030, 0.040), grain_um=(85.0, 105.0)),
     "P90": dict(mean_poro=(0.135, 0.155), std_poro=(0.030, 0.040), grain_um=(87.0, 107.0)),
@@ -138,7 +163,15 @@ def correlated_field(rng, nx, ny, nz, mean, std, corr):
     return f * std + mean
 
 
-def tier_of(r, n=N_3D):
+def tier_of(r, n=None):
+    """Quality tier of realization index r, splitting the ensemble in three.
+
+    `n` defaults to the *current* value of N_3D rather than binding it as a
+    default argument: a default is evaluated once at definition time, so binding
+    it would make --n-3d silently ineffective for tier assignment while the deck
+    loop honoured it, splitting the ensemble at the wrong boundaries.
+    """
+    n = N_3D if n is None else n
     g = n // 3
     return "P10" if r < g else ("P50" if r < 2 * g else "P90")
 
@@ -514,7 +547,7 @@ def build_fine_deck(template, r, tier, phi, k, p):
 # ============================================================================
 # main build
 # ============================================================================
-def main(out_root=None):
+def main(out_root=None, n_3d=None, n_fine=None):
     out_root = out_root or OUT_DIR
     leverett_ladder_check()
     out_dirs = {
@@ -596,8 +629,10 @@ def main(out_root=None):
 
     open(os.path.join(out_root, "MANIFEST.csv"), "w").write("".join(manifest))
     n_decks = N_3D * 5 + N_FINE
-    print(f"\nBuilt {n_decks} decks (FIELD 90+90, MULTI 90+90, FINE 50, "
-          f"TRANSLATION 90), {N_3D} field NPZs, MANIFEST.csv")
+    print(f"\nBuilt {n_decks} decks (FIELD {N_3D}x2, MULTI {N_3D}x2, FINE {N_FINE}, "
+          f"TRANSLATION {N_3D}), {N_3D} field NPZs, MANIFEST.csv")
+    print(f"tier boxes in use: " + ", ".join(
+        f"{t}=phi{v['mean_poro']}" for t, v in TIERS.items()))
 
 
 if __name__ == "__main__":
@@ -608,7 +643,26 @@ if __name__ == "__main__":
                     "decks in this directory (exact geology reproduction)")
     ap.add_argument("--family", choices=["FIELD", "MULTI"], default="FIELD",
                     help="rock-fluid family when using --from-decks")
+    ap.add_argument("--n-3d", type=int, default=N_3D,
+                    help="realizations per 3-D family (FIELD/MULTI/TRANSLATION)")
+    ap.add_argument("--n-fine", type=int, default=N_FINE,
+                    help="realizations for the FINE 2-D family")
+    ap.add_argument("--tiers", choices=["v1", "v2"], default="v1",
+                    help="v1 = published boxes (mid/high overlap 75%%); "
+                         "v2 = separated low/mid/high boxes with real spread")
     args = ap.parse_args()
+
+    # apply ensemble-size and tier choices to the module globals the builders read
+    TIERS.clear()
+    TIERS.update(TIERS_V2 if args.tiers == "v2" else TIERS_V1)
+    N_3D = args.n_3d
+    N_FINE = args.n_fine
+    _base = N_FINE // 3
+    FINE_TIER_N.clear()
+    FINE_TIER_N.update({"P10": _base, "P50": _base, "P90": N_FINE - 2 * _base})
+    print(f"[generate] tiers={args.tiers}  N_3D={N_3D}  N_FINE={N_FINE} "
+          f"({FINE_TIER_N})")
+
     if args.from_decks:
         build_from_decks(args.from_decks, args.family, args.out)
     else:

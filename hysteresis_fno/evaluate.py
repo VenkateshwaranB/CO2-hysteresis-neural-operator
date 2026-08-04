@@ -30,7 +30,9 @@ def run(ckpt_path, data_root, scenario=None):
     model.load_state_dict(ckpt["model"])
     model.to(device).eval()
 
-    _, test_ds = load_split(data_root, ckpt["case"], ckpt["physics"],
+    # three-way split: the last element is the held-out test partition, which the
+    # training loop never consulted for model selection
+    *_, test_ds = load_split(data_root, ckpt["case"], ckpt["physics"],
                             ckpt["orientation"], scenario)
     loader = DataLoader(test_ds, batch_size=config.BATCH_SIZE)
     sg_p, sg_t, sw_p, sw_t, hy_p, hy_t = [], [], [], [], [], []

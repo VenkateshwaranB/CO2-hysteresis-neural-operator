@@ -40,10 +40,23 @@ def case_dir(data_root, case, physics, orientation, scenario):
 
 
 def load_split(data_root, case, physics, orientation, scenario):
-    """Return (train_dataset, test_dataset) for one configuration."""
+    """Return (train, val, test) datasets for one configuration.
+
+    Three partitions, split by realization. The validation partition is what the
+    training loop selects the checkpoint on; the test partition is touched only
+    once, by evaluate.py, after training has finished.
+    """
     d = case_dir(data_root, case, physics, orientation, scenario)
-    X_tr, Y_tr = np.load(f"{d}/X_train.npy"), np.load(f"{d}/Y_train.npy")
-    X_te, Y_te = np.load(f"{d}/X_test.npy"), np.load(f"{d}/Y_test.npy")
+    out = []
+    for name in ("train", "val", "test"):
+        xp, yp = f"{d}/X_{name}.npy", f"{d}/Y_{name}.npy"
+        if not os.path.exists(xp):
+            raise FileNotFoundError(
+                f"{xp} not found. This build predates the three-way split; "
+                f"rebuild with `python -m hysteresis_fno.build_dataset` so a "
+                f"validation partition exists (selecting on test is leakage).")
+        out.append(ArrayDataset(np.load(xp), np.load(yp)))
     exp = config.CASES[case]["in_channels"]
-    assert X_tr.shape[1] == exp, f"{case}: expected {exp} channels, got {X_tr.shape[1]}"
-    return ArrayDataset(X_tr, Y_tr), ArrayDataset(X_te, Y_te)
+    assert out[0].X.shape[1] == exp, \
+        f"{case}: expected {exp} channels, got {out[0].X.shape[1]}"
+    return tuple(out)

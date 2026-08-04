@@ -91,15 +91,31 @@ ALL_TIMESTEPS = [
     54422, 54787,
 ]
 
-# unseen report steps held out from training to test temporal generalization
+# Report steps held out from training to test temporal generalisation.
+# Every entry below is asserted to exist in ALL_TIMESTEPS at import time: an entry
+# that is not an actual report step is silently never held out, which previously
+# let a claimed temporal holdout be reported without one ever taking effect.
 TEST_TIMESTEPS = {
-    "injection":  [243, 1461, 2557, 4818, 6210, 7305, 8766],
+    "injection":  [243, 1461, 2557, 4749, 6210, 7305, 8766],
     "withdrawal": [9862, 12054, 13515, 14976, 17167, 20820, 24472, 28125,
                    31777, 35430, 39081, 42734, 46386, 50039, 53691],
 }
 TEST_TIMESTEPS["both"] = TEST_TIMESTEPS["injection"] + TEST_TIMESTEPS["withdrawal"]
 
+_missing = {k: [t for t in v if t not in set(ALL_TIMESTEPS)]
+            for k, v in TEST_TIMESTEPS.items()}
+assert not any(_missing.values()), (
+    f"TEST_TIMESTEPS contains steps absent from ALL_TIMESTEPS: {_missing}. "
+    "A held-out step that is not a report step is never actually held out.")
+del _missing
+
 # --- training ---------------------------------------------------------------
+# Realization-level split. The validation partition exists so the checkpoint is
+# selected without ever touching the test partition; selecting on test and then
+# reporting on test is leakage and biases every reported metric optimistically.
+TEST_FRAC = 0.20
+VAL_FRAC = 0.15          # fraction of the NON-test realizations used for selection
+SEED = 0
 WIDTH = 32
 EPOCHS = 50
 BATCH_SIZE = 12

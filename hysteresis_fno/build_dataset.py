@@ -158,12 +158,32 @@ def _slice_stack(case, orientation, sg, sw, phi, perm, hys, rt, inj, tnorm):
     return np.stack(Xs), np.stack(Ys)
 
 
-def scenario_step_indices(scenario, n_steps):
+def scenario_step_indices(scenario, n_steps, hold_out=None):
+    """Report-step indices inside a scenario window.
+
+    `hold_out` selects the temporal partition:
+      None      every step in the window (no temporal holdout);
+      "train"   the window minus config.TEST_TIMESTEPS[scenario];
+      "test"    only config.TEST_TIMESTEPS[scenario].
+
+    Passing None reproduces the original behaviour. A claim that a model was
+    evaluated on unseen report steps requires "train"/"test" to have been used;
+    with None, every step is seen during training and no such claim is supported.
+    """
     lo, hi = config.SCENARIOS[scenario]["start"], config.SCENARIOS[scenario]["end"]
-    return [i for i, d in enumerate(config.ALL_TIMESTEPS) if lo <= d <= hi and i < n_steps]
+    idx = [i for i, d in enumerate(config.ALL_TIMESTEPS)
+           if lo <= d <= hi and i < n_steps]
+    if hold_out is None:
+        return idx
+    held = {config.ALL_TIMESTEPS.index(t) for t in config.TEST_TIMESTEPS[scenario]}
+    if hold_out == "train":
+        return [i for i in idx if i not in held]
+    if hold_out == "test":
+        return [i for i in idx if i in held]
+    raise ValueError(f"hold_out must be None, 'train' or 'test'; got {hold_out!r}")
 
 
-def build_realization(case, orientation, scenario, paths):
+def build_realization(case, orientation, scenario, paths, hold_out=None):
     """All slices/steps for one realization -> (X, Y)."""
     nx, ny, nz = config.CASES[case]["nx"], config.CASES[case]["ny"], config.CASES[case]["nz"]
     sg_all = np.load(paths["SG"])                       # (T, n_cells)
@@ -172,7 +192,7 @@ def build_realization(case, orientation, scenario, paths):
     perm = _static(paths["PERM"]).reshape(nx, ny, nz)
     rt = classify_rock_types(phi, perm) if config.CASES[case]["n_rock_types"] > 1 else None
     hys_all = identify_patterns(sw_all).reshape(-1, nx, ny, nz)
-    steps = scenario_step_indices(scenario, sg_all.shape[0])
+    steps = scenario_step_indices(scenario, sg_all.shape[0], hold_out)
     Xs, Ys = [], []
     for i in steps:
         tnorm = i / (len(config.ALL_TIMESTEPS) - 1)
@@ -184,30 +204,75 @@ def build_realization(case, orientation, scenario, paths):
     return np.concatenate(Xs), np.concatenate(Ys)
 
 
-def build_case(npy_dir, out_dir, case, physics, orientation, scenario, test_frac=0.2, seed=0):
-    """Build and write X_/Y_{train,test}.npy for one configuration."""
+def channel_stats(X):
+    """Per-channel mean/std over a training array (N, C, H, W).
+
+    Input channels arrive on wildly different scales: porosity is O(0.1),
+    log10-permeability is O(1), and the rock-type index is an integer 1-5, so the
+    categorical channel enters a linear lifting layer with 20-50x the amplitude of
+    the porosity channel. Standardising removes that confound, so a comparison
+    between a 6-channel and a 7-channel model measures the information the extra
+    channel carries rather than its amplitude.
+    """
+    mean = X.mean(axis=(0, 2, 3), dtype=np.float64)
+    std = X.std(axis=(0, 2, 3), dtype=np.float64)
+    std[std < 1e-8] = 1.0            # constant channels (e.g. kv/kh) pass through
+    return mean.astype(np.float32), std.astype(np.float32)
+
+
+def build_case(npy_dir, out_dir, case, physics, orientation, scenario,
+               test_frac=None, val_frac=None, seed=None, hold_out=None):
+    """Build and write X_/Y_{train,val,test}.npy for one configuration.
+
+    The split is three-way and by realization. A validation partition is required
+    so the training checkpoint can be selected without consulting the test
+    partition; selecting on test and reporting on test is leakage.
+    """
+    test_frac = config.TEST_FRAC if test_frac is None else test_frac
+    val_frac = config.VAL_FRAC if val_frac is None else val_frac
+    seed = config.SEED if seed is None else seed
+
     runs = find_realizations(npy_dir)
     if not runs:
         raise FileNotFoundError(f"no SG_*.npy realizations under {npy_dir}")
-    keys = list(runs)
+    keys = sorted(runs)                      # sorted: the split is reproducible
     rng = np.random.default_rng(seed)
     order = rng.permutation(len(keys))
     n_test = max(1, int(round(test_frac * len(keys))))
+    n_val = max(1, int(round(val_frac * (len(keys) - n_test))))
     test_keys = {keys[i] for i in order[:n_test]}
+    val_keys = {keys[i] for i in order[n_test:n_test + n_val]}
 
-    split = {"train": [], "test": []}
+    split = {"train": [], "val": [], "test": []}
     for key in keys:
-        X, Y = build_realization(case, orientation, scenario, runs[key])
-        split["test" if key in test_keys else "train"].append((X, Y))
+        name = "test" if key in test_keys else ("val" if key in val_keys else "train")
+        # temporal holdout: training realizations also drop the held-out
+        # report steps, so 'unseen report step' means what it says.
+        ho = None if hold_out is None else ("test" if name == "test" else "train")
+        X, Y = build_realization(case, orientation, scenario, runs[key], ho)
+        split[name].append((X, Y))
 
     os.makedirs(out_dir, exist_ok=True)
+    arrays = {}
     for name, items in split.items():
-        X = np.concatenate([x for x, _ in items]).astype(np.float32)
-        Y = np.concatenate([y for _, y in items]).astype(np.float32)
-        np.save(os.path.join(out_dir, f"X_{name}.npy"), X)
+        arrays[name] = (
+            np.concatenate([x for x, _ in items]).astype(np.float32),
+            np.concatenate([y for _, y in items]).astype(np.float32))
+
+    # normalisation is fit on TRAIN only and applied to all three partitions
+    mean, std = channel_stats(arrays["train"][0])
+    np.savez(os.path.join(out_dir, "norm_stats.npz"), mean=mean, std=std,
+             channels=np.array(config.CHANNELS[config.CASES[case]["in_channels"]]))
+    for name, (X, Y) in arrays.items():
+        Xn = (X - mean[None, :, None, None]) / std[None, :, None, None]
+        np.save(os.path.join(out_dir, f"X_{name}.npy"), Xn.astype(np.float32))
         np.save(os.path.join(out_dir, f"Y_{name}.npy"), Y)
-        print(f"  {name}: X {X.shape}  Y {Y.shape}")
-    print(f"{len(keys)} realizations ({n_test} test) -> {out_dir}")
+        print(f"  {name}: X {Xn.shape}  Y {Y.shape}")
+    n_tr = len(keys) - n_test - n_val
+    print(f"{len(keys)} realizations -> train {n_tr} / val {n_val} / test {n_test}"
+          f"  ->  {out_dir}")
+    print("  channel mean:", np.round(mean, 4))
+    print("  channel std :", np.round(std, 4))
     return out_dir
 
 
@@ -219,10 +284,16 @@ def main():
     ap.add_argument("--physics", default="RP", choices=["RP", "RPC"])
     ap.add_argument("--orientation", default="vertical", choices=["vertical", "horizontal"])
     ap.add_argument("--scenario", default="both", choices=list(config.SCENARIOS))
-    ap.add_argument("--test-frac", type=float, default=0.2)
+    ap.add_argument("--test-frac", type=float, default=config.TEST_FRAC)
+    ap.add_argument("--val-frac", type=float, default=config.VAL_FRAC)
+    ap.add_argument("--seed", type=int, default=config.SEED)
+    ap.add_argument("--hold-out-timesteps", action="store_true",
+                    help="also hold out config.TEST_TIMESTEPS from training, "
+                         "so temporal-generalisation claims are supported")
     args = ap.parse_args()
     build_case(args.npy, args.out, args.case, args.physics, args.orientation,
-               args.scenario, args.test_frac)
+               args.scenario, args.test_frac, args.val_frac, args.seed,
+               hold_out="split" if args.hold_out_timesteps else None)
 
 
 if __name__ == "__main__":

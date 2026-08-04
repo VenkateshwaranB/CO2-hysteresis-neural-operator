@@ -85,28 +85,56 @@ class FNO2D(nn.Module):
 
 
 class AFNOBlock(nn.Module):
-    def __init__(self, dim, modes1, modes2):
-        super().__init__()
-        self.modes1 = modes1
-        self.modes2 = modes2
-        self.scale = 1 / (dim * dim)
-        self.weights1 = nn.Parameter(
-            self.scale * torch.rand(dim, dim, modes1, modes2, dtype=torch.cfloat))
-        self.weights2 = nn.Parameter(
-            self.scale * torch.rand(dim, dim, modes1, modes2, dtype=torch.cfloat))
+    """Adaptive Fourier Neural Operator block (Guibas et al., 2022).
 
-    def compl_mul2d(self, inp, weights):
-        return torch.einsum("bixy,ioxy->boxy", inp, weights)
+    Unlike the plain spectral convolution, the token mixing here is a two-layer
+    channel MLP applied *in the Fourier domain*, followed by a soft-shrinkage
+    that sparsifies the spectrum — that shrinkage is the "adaptive" part, and it
+    is what distinguishes AFNO from FNO.
+
+    The MLP acts on the real and imaginary parts jointly (a complex-valued weight
+    is equivalent to a real 2x2 block acting on (Re, Im)), with GELU between the
+    two layers so the block is genuinely nonlinear. An earlier version of this
+    class applied a single linear spectral weight with no activation, which made
+    the whole AFNO trunk an affine map and did not implement the mechanism the
+    method is named for.
+    """
+
+    def __init__(self, dim, modes1, modes2, hidden_ratio=1.0, sparsity=0.01):
+        super().__init__()
+        self.modes1, self.modes2 = modes1, modes2
+        self.sparsity = sparsity
+        hidden = max(1, int(dim * hidden_ratio))
+        scale = 1.0 / dim
+        self.w1 = nn.Parameter(scale * torch.rand(dim, hidden, dtype=torch.cfloat))
+        self.b1 = nn.Parameter(torch.zeros(hidden, dtype=torch.cfloat))
+        self.w2 = nn.Parameter(scale * torch.rand(hidden, dim, dtype=torch.cfloat))
+        self.b2 = nn.Parameter(torch.zeros(dim, dtype=torch.cfloat))
+
+    @staticmethod
+    def _cgelu(z):
+        """GELU applied to the real and imaginary parts separately."""
+        return torch.complex(F.gelu(z.real), F.gelu(z.imag))
+
+    def _csoftshrink(self, z):
+        """Soft-thresholding: drives small spectral coefficients to exactly zero."""
+        return torch.complex(F.softshrink(z.real, self.sparsity),
+                             F.softshrink(z.imag, self.sparsity))
+
+    def _mlp(self, block):                       # block: (B, C, m1, m2)
+        z = torch.einsum("bcxy,cd->bdxy", block, self.w1) + self.b1[None, :, None, None]
+        z = self._cgelu(z)
+        z = torch.einsum("bdxy,dc->bcxy", z, self.w2) + self.b2[None, :, None, None]
+        return self._csoftshrink(z)
 
     def forward(self, x):
         residual = x
         _, _, H, W = x.shape
         x_ft = torch.fft.rfft2(x)
         out_ft = torch.zeros_like(x_ft)
-        out_ft[:, :, :self.modes1, :self.modes2] = self.compl_mul2d(
-            x_ft[:, :, :self.modes1, :self.modes2], self.weights1)
-        out_ft[:, :, -self.modes1:, :self.modes2] = self.compl_mul2d(
-            x_ft[:, :, -self.modes1:, :self.modes2], self.weights2)
+        m1, m2 = self.modes1, self.modes2
+        out_ft[:, :, :m1, :m2] = self._mlp(x_ft[:, :, :m1, :m2])
+        out_ft[:, :, -m1:, :m2] = self._mlp(x_ft[:, :, -m1:, :m2])
         return torch.fft.irfft2(out_ft, s=(H, W)) + residual
 
 
@@ -125,8 +153,10 @@ class AFNO2D(nn.Module):
         x = x.permute(0, 2, 3, 1)
         x = self.fc0(x)
         x = x.permute(0, 3, 1, 2)
-        for afno in self.afno_layers:
+        for i, afno in enumerate(self.afno_layers):
             x = afno(x)
+            if i < len(self.afno_layers) - 1:
+                x = F.gelu(x)          # nonlinearity BETWEEN blocks
         x = x.permute(0, 2, 3, 1)
         x = F.gelu(self.fc1(x))
         saturations = torch.sigmoid(self.fc_saturation(x)).permute(0, 3, 1, 2)
