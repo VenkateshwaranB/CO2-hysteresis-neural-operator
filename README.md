@@ -145,7 +145,7 @@ history. A change of more than 0.0001 counts as a reversal.
 ## Data
 
 The extracted arrays of all realizations at the 161 report steps, the trained models and their run
-records will be deposited with Zenodo on acceptance of the manuscript. The DOI will be added here.
+records are available from Zenodo: https://doi.org/10.5281/zenodo.25750496.
 
 The arrays of the deposit also hold a field named `hys`, written with a threshold of 0.001. It is not the
 class used in the paper, and this code does not read it.
