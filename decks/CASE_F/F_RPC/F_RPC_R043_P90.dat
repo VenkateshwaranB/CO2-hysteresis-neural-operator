@@ -1,0 +1,439 @@
+**  geology lifted verbatim from archived deck FINE_SCALE_2D_HOMOG_HYS03_DK01_R043_P90.dat
+**  F_RPC_R043_P90 -- realization 43, tier P90
+**  Saturation functions: Boon et al. (2022) Table 2 p4 + supplementary,
+**  rate-independent forms only; capillary pressure in psi (*INUNIT *FIELD).
+**  Boundary/pressure: configuration E6 (hydrostatic, no producer, aquifer).
+**  Constant injection rate throughout.
+**--------------------------------------------------------------------**
+** GMGHG005.DAT:  CO2 Sequestration - Gas phase hysteresis            **
+**--------------------------------------------------------------------**
+**--------------------------------------------------------------------**
+**                                                                    **
+** FILE:  GMGHG005.DAT                                                **
+**                                                                    **
+** MODEL: CART 9x9x24 GRID              CO2 INJECTION INTO AN         **
+**        2 COMPONENTS                  AQUIFER WITHOUT GEOCHEMISTRY  **
+**        WATER-GAS MODEL                                             **
+**        FIELD UNITS                                                 **
+**                                                                    **
+**--------------------------------------------------------------------**
+**                                                                    **
+** This template data set is constructed to model gas sequestration   **
+** into an  aquifer.  CO2 injection is done for first 25 years.       **
+** The injector is shutin thereafter and the fate of CO2 is modelled  **
+** for next 225 years.                                                **
+**                                                                    **
+** Solubility of CO2 in water is modeled via Harvey's correlation for **
+** Henry's Law constants. Hysteresis in gas phase is modelled and     **
+** trapped gas saturation is output for visualization and plotting.   **
+**                                                                    **
+**--------------------------------------------------------------------**
+** CONTACT CMG at (403)531-1300 or support@cmgl.ca                    **
+**--------------------------------------------------------------------**
+
+*RESULTS *SIMULATOR *GEM
+FILENAMES OUTPUT SRFOUT RESTARTOUT INDEX-OUT MAINRESULTSOUT 
+*TITLE1 'GEM-GHG'
+*TITLE2 'Geological 01 (Fluvial_Channelized) - Fluvial reservoir with meandering channels'
+*TITLE3 'Solubility from SW-PR EOS'
+*CASEID 'GEOLOGICAL_01_FLUVIAL_CHANNELIZED'
+*INUNIT *FIELD
+
+*WSRF   *GRID  *TIME
+*WSRF   *WELL  1
+*WRST   0
+*WPRN   *ITER  *BRIEF
+*OUTPRN *GRID  *PERM *POROS
+*OUTSRF *WELL  *PAVG *GHGTHY *GHGSCRIT *GHGSOL *GHGLIQ *GHGGAS
+*OUTSRF *GRID  *PRES *SG *SW *DENG  *Z 'CO2' *W 'CO2' *DENW *POROS *PERM
+               *KRW *KRG *SGHYS *SGDTHY *SGRHYS
+
+** Output CO2 inventory special history in mols, std volume, and mass units.
+** These keywords must appear on a line by itself.
+*OUTSRF *SPECIAL *CO2-INV-MOLS ** (equiv to *GHGGAS *GHGLIQ *GHGSCRIT *GHGTHY *GHGSOL *GHGAQU *GHGMNR)
+*OUTSRF *SPECIAL *CO2-INV-VOL  ** (equiv to *GHGGASV *GHGLIQV *GHGSCRITV *GHGTHYV *GHGSOLV *GHGAQUV *GHGMNRV)
+*OUTSRF *SPECIAL *CO2-INV-MASS ** (equiv to *GHGGASM *GHGLIQM *GHGSCRITM *GHGTHYM *GHGSOLM *GHGAQUM *GHGMNRM) 
+
+*INVENTORY-CO2
+
+**--------------------------- RESERVOIR DATA ----------------------------
+
+*GRID  *CART  50  1  200
+*KDIR *DOWN
+*DI  *CON  183.3
+*DJ  *CON  183.3
+*DK  *CON  1.0
+*DEPTH  *TOP 1 1 1  7425.00
+*POR  *CON  0.19913300
+*PERMI *CON  256.490000
+*PERMJ *EQUALSI
+**  Vertical permeability: kv/kh = 0.12304 for this realization, which varies
+**  from deck to deck, so the kv/kh input channel carries information.
+*PERMK *CON  31.558367
+*CPOR  4.0E-06
+*PRPOR  3550.0
+
+**---------------------------- FLUID COMPONENT DATA --------------------
+
+**  Open lateral boundary as an analytic aquifer (configuration E6).
+*AQUIFER  *REGION  50:50    1:1   1:200  *IDIR
+*AQMETHOD  *FETKOVICH
+*AQCOMP   7.0E-06        ** rock plus brine, 1/psi
+*AQVISC   0.4            ** brine viscosity, cp
+*AQPROP                  ** thickness(ft) porosity perm(mD) radius(ft) angle
+    200.0      0.115      100.0        3712.0     1.0
+*AQLEAK  *ON
+
+*MODEL   *PR
+*NC    2    2
+*TRES       200.000
+*PVC3  1.2000000E+00
+*COMPNAME
+           'CO2'          'C1'
+*SG         8.1800000E-01  3.0000000E-01
+*TB        -1.0921000E+02 -2.5861000E+02
+*PCRIT      7.2800000E+01  4.5400000E+01
+*VCRIT      9.4000000E-02  9.9000000E-02
+*TCRIT      3.0420000E+02  1.9060000E+02
+*AC         2.2500000E-01  8.0000000E-03
+*MW         4.4010000E+01  1.6043000E+01
+*HCFLAG     0              0
+*BIN
+            1.0300000E-01
+*VSHIFT     0.0000000E+00  0.0000000E+00
+*VISCOR *HZYT
+*MIXVC      1.0000000E+00
+*VISVC      9.4000000E-02  9.9000000E-02
+*VISCOEFF   1.0230000E-01  2.3364000E-02  5.8533000E-02 -4.0758000E-02
+            9.3324000E-03
+*OMEGA      4.5723553E-01  4.5723553E-01
+*OMEGB      7.7796074E-02  7.7796074E-02
+*PCHOR      7.8000000E+01  7.7000000E+01
+
+*SOLUBILITY  
+
+*HENRY-CORR-CO2        ** Use Harvey's correlation for Hen Law const.
+
+*TRACE-COMP 2
+
+**---------------------------- ROCK FLUID -------------------------------
+**--------------------------- ROCK FLUID ----------------------------
+** Saturation functions from Boon et al. (2022), J. Pet. Sci. Eng. 209,
+** 109934 -- Table 2 (p4) and the supplementary 'Anisotropic
+** Parameters.xlsx' / 'kr_pc_plotter_anisotropic.m'.
+**   krw  = sqrt(S*) * [1 - (1 - S*^(1/m))^m]^2        (van Genuchten-Mualem)
+**   krg  = (1 - S*^2) * (1 - S*)^2
+**   Pc   = Pe * [S*^(-1/m) - 1]^(1-m)                  (van Genuchten)
+**   S*   = (Sw - Swr) / (1 - Swr)
+** Rate-independent forms only: every deck runs a constant injection rate,
+** so the rate-dependent parameter family is deliberately not used.
+** Pc is in psi (*INUNIT *FIELD); Boon publishes Pa, converted at 6894.757.
+** Capillary pressure is given in both tables, as CMG's water-gas model
+** expects: Pcog rises with Sg, Pcow falls with Sw, both from the same
+** curve, with the drainage and imbibition branches coinciding at connate
+** water (GEM's ENDPTS check) and the imbibition branch below drainage
+** elsewhere.  Gas-side capillary hysteresis is supported for the
+** liquid-gas system (CMG dictionary: PCGISCL, SGRMAX), and it is the pair
+** that belongs with *HYSKRG.
+*ROCKFLUID
+
+**====================================================================
+** ROCK TYPE 1: Fine sandstone (FSst)
+**   Boon et al. Table 2 p4:  phi 0.280   k 365.500 mD   Pe 1000 Pa
+**                            Swr 0.159   m 0.600
+**   HYSKRG 0.30   kv/kh 0.10
+**====================================================================
+*RPT
+
+*SGT
+**        Sg       krg      krog   Pcog(psi) Pcogi(psi)
+     0.00000  0.000000    0.000    0.00000    0.00000
+     0.00562  0.000001    0.000    0.02409    0.01212
+     0.02233  0.000037    0.000    0.04228    0.02170
+     0.04967  0.000400    0.000    0.05928    0.03139
+     0.08689  0.002092    0.000    0.07609    0.04197
+     0.13299  0.007283    0.000    0.09334    0.05405
+     0.18670  0.019452    0.000    0.11161    0.06819
+     0.24656  0.043008    0.000    0.13152    0.08504
+     0.31093  0.082386    0.000    0.15382    0.10534
+     0.37806  0.140850    0.000    0.17953    0.13012
+     0.44612  0.219355    0.000    0.21010    0.16077
+     0.51325  0.315885    0.000    0.24764    0.19939
+     0.57762  0.425471    0.000    0.29548    0.24921
+     0.63748  0.540923    0.000    0.35903    0.31559
+     0.69119  0.654034    0.000    0.44761    0.40775
+     0.73729  0.756877    0.000    0.57818    0.54253
+     0.77451  0.842833    0.000    0.78277    0.75183
+     0.80185  0.907098    0.000    1.11812    1.09209
+     0.81856  0.946672    0.000    1.62272    1.60107
+     0.82418  0.960016    0.000    1.96730    1.94763
+
+*SWT
+**        Sw       krw      krow   Pcwo(psi) Pcwoi(psi)
+     0.15900  0.000000    0.000    1.96730    1.96730
+     0.18144  0.000000    0.000    1.62272    1.60107
+     0.19815  0.000003    0.000    1.11812    1.09209
+     0.22549  0.000022    0.000    0.78277    0.75183
+     0.26271  0.000119    0.000    0.57818    0.54253
+     0.30881  0.000494    0.000    0.44761    0.40775
+     0.36252  0.001626    0.000    0.35903    0.31559
+     0.42238  0.004467    0.000    0.29548    0.24921
+     0.48675  0.010635    0.000    0.24764    0.19939
+     0.55388  0.022546    0.000    0.21010    0.16077
+     0.62194  0.043420    0.000    0.17953    0.13012
+     0.68907  0.077100    0.000    0.15382    0.10534
+     0.75344  0.127665    0.000    0.13152    0.08504
+     0.81330  0.198843    0.000    0.11161    0.06819
+     0.86701  0.293261    0.000    0.09334    0.05405
+     0.91311  0.411601    0.000    0.07609    0.04197
+     0.95033  0.551701    0.000    0.05928    0.03139
+     0.97767  0.707510    0.000    0.04228    0.02170
+     0.99438  0.867163    0.000    0.02409    0.01212
+     1.00000  1.000000    0.000    0.00000    0.00000
+
+*HYSKRG 0.30
+*INITIAL
+
+VERTICAL DEPTH_AVE WATER_GAS NOTRANZONE EQUIL
+
+*ZGAS     0.0001  0.9999
+
+REFPRES 
+  3375.0
+REFDEPTH 
+  7500.0
+
+DWGC 
+  100.0
+
+*SEPARATOR
+           14.70000  60.00000
+**--------------------------------  NUMERICAL --------------
+*NUMERICAL
+*NORM      *PRESS     500.
+*NORM      *SATUR  0.005
+*NORM      *GMOLAR 0.005
+
+*CONVERGE *PRESS  1.E-04
+*CONVERGE *HC     5.E-05
+*CONVERGE *WATER  5.E-05
+
+*MAXCHANGE *PRESS   5000.
+*MAXCHANGE  *GMOLAR 0.8
+*MAXCHANGE  *SATUR  0.8
+*CONVERGE   *MAXRES 1.E-04
+
+*NORTH 80
+*ITERMAX 200
+*DTMIN    1.E-06
+*DTMAX    182.5
+**-------------------------------  WELL DATA  -----------
+*RUN
+*DATE 2000 1 1
+      *DTWELL   0.01
+**       *WELL 1 'INJ'
+**
+WELL  'INJ'
+INJECTOR 'INJ'
+INCOMP  SOLVENT  1.0  0.0
+OPERATE  MAX  STG  268000.0  CONT
+OPERATE  MAX  BHP  4756.0  CONT
+**          rad  geofac  wfrac  skin
+GEOMETRY  K  1.0  0.34  1.0  0.0  
+      PERF       GEO  'INJ'
+** UBA               ff          Status  Connection  
+    1 1 1:200         1.0  OPEN
+**
+      *AIMWELL  *WELLNN
+DATE 2000 02 29
+DATE 2000 03 31
+DATE 2000 04 30
+DATE 2000 05 31
+DATE 2000 06 30
+
+DATE 2000 07 31
+DATE 2000 08 31
+DATE 2000 09 30
+DATE 2000 10 31
+DATE 2000 11 30
+
+DATE 2001 01 01
+DATE 2002 01 01
+DATE 2003 01 01
+DATE 2004 01 01
+DATE 2005 01 01
+
+DATE 2006 01 01
+DATE 2007 01 01
+DATE 2008 01 01
+DATE 2009 01 01
+DATE 2010 01 01
+
+DATE 2011 01 01
+DATE 2012 01 01
+DATE 2013 01 01
+DATE 2014 01 01
+DATE 2015 01 01
+
+DATE 2016 01 01
+DATE 2017 01 01
+DATE 2018 01 01
+DATE 2019 01 01
+DATE 2020 01 01
+
+DATE 2021 01 01
+DATE 2022 01 01
+DATE 2023 01 01
+DATE 2024 01 01
+DATE 2025 01 01
+SHUTIN 'INJ'
+
+DATE 2026 01 01
+DATE 2027 01 01
+DATE 2028 01 01
+DATE 2029 01 01
+DATE 2030 01 01
+
+DATE 2031 01 01
+DATE 2032 01 01
+DATE 2033 01 01
+DATE 2034 01 01
+DATE 2035 01 01
+
+DATE 2036 01 01
+DATE 2037 01 01
+DATE 2038 01 01
+DATE 2039 01 01
+DATE 2040 01 01
+DATE 2041 01 01
+DATE 2042 01 01
+DATE 2043 01 01
+DATE 2044 01 01
+DATE 2045 01 01
+DATE 2046 01 01
+DATE 2047 01 01
+DATE 2048 01 01
+DATE 2049 01 01
+DATE 2050 01 01
+DATE 2051 01 01
+DATE 2052 01 01
+DATE 2053 01 01
+DATE 2054 01 01
+DATE 2055 01 01
+DATE 2056 01 01
+DATE 2057 01 01
+DATE 2058 01 01
+DATE 2059 01 01
+DATE 2060 01 01
+DATE 2061 01 01
+DATE 2062 01 01
+DATE 2063 01 01
+DATE 2064 01 01
+DATE 2065 01 01
+DATE 2066 01 01
+DATE 2067 01 01
+DATE 2068 01 01
+DATE 2069 01 01
+DATE 2070 01 01
+DATE 2071 01 01
+DATE 2072 01 01
+DATE 2073 01 01
+DATE 2074 01 01
+DATE 2075 01 01
+DATE 2076 01 01
+DATE 2077 01 01
+DATE 2078 01 01
+DATE 2079 01 01
+DATE 2080 01 01
+DATE 2081 01 01
+DATE 2082 01 01
+DATE 2083 01 01
+DATE 2084 01 01
+DATE 2085 01 01
+DATE 2086 01 01
+DATE 2087 01 01
+DATE 2088 01 01
+DATE 2089 01 01
+DATE 2090 01 01
+DATE 2091 01 01
+DATE 2092 01 01
+DATE 2093 01 01
+DATE 2094 01 01
+DATE 2095 01 01
+DATE 2096 01 01
+DATE 2097 01 01
+DATE 2098 01 01
+DATE 2099 01 01
+DATE 2100 01 01
+DATE 2101 01 01
+DATE 2102 01 01
+DATE 2103 01 01
+DATE 2104 01 01
+DATE 2105 01 01
+DATE 2106 01 01
+DATE 2107 01 01
+DATE 2108 01 01
+DATE 2109 01 01
+DATE 2110 01 01
+DATE 2111 01 01
+DATE 2112 01 01
+DATE 2113 01 01
+DATE 2114 01 01
+DATE 2115 01 01
+DATE 2116 01 01
+DATE 2117 01 01
+DATE 2118 01 01
+DATE 2119 01 01
+DATE 2120 01 01
+DATE 2121 01 01
+DATE 2122 01 01
+DATE 2123 01 01
+DATE 2124 01 01
+DATE 2125 01 01
+DATE 2126 01 01
+DATE 2127 01 01
+DATE 2128 01 01
+DATE 2129 01 01
+DATE 2130 01 01
+DATE 2131 01 01
+DATE 2132 01 01
+DATE 2133 01 01
+DATE 2134 01 01
+DATE 2135 01 01
+DATE 2136 01 01
+DATE 2137 01 01
+DATE 2138 01 01
+DATE 2139 01 01
+DATE 2140 01 01
+DATE 2141 01 01
+DATE 2142 01 01
+DATE 2143 01 01
+DATE 2144 01 01
+DATE 2145 01 01
+DATE 2146 01 01
+DATE 2147 01 01
+DATE 2148 01 01
+DATE 2149 01 01
+DATE 2150 01 01
+*STOP
+
+RESULTS SPEC 'Permeability J'  
+RESULTS SPEC SPECNOTCALCVAL -99999      
+RESULTS SPEC REGION 'All Layers (Whole Grid)'
+RESULTS SPEC REGIONTYPE 'REGION_WHOLEGRID'
+RESULTS SPEC LAYERNUMB 0
+RESULTS SPEC PORTYPE 1
+RESULTS SPEC EQUALSI 0 1           
+RESULTS SPEC SPECKEEPMOD 'YES'
+RESULTS SPEC STOP
+
+
+RESULTS SPEC 'Permeability K'  
+RESULTS SPEC SPECNOTCALCVAL -99999      
+RESULTS SPEC REGION 'All Layers (Whole Grid)'
+RESULTS SPEC REGIONTYPE 'REGION_WHOLEGRID'
+RESULTS SPEC LAYERNUMB 0
+RESULTS SPEC PORTYPE 1
+RESULTS SPEC EQUALSI 1 0.1         
+RESULTS SPEC SPECKEEPMOD 'YES'
+RESULTS SPEC STOP

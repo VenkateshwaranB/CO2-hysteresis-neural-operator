@@ -27,6 +27,7 @@ hysteresis_fno/
   models.py            FNO, U-FNO, AFNO and U-Net
   train.py             training
   evaluate.py          scores by period, and grid transfer
+  sr3_reader.py        general reader for .sr3 files, by N. Andrianov (see License)
 requirements.txt
 LICENSE
 ```
@@ -158,4 +159,6 @@ under review.
 
 ## License
 
-MIT, see `LICENSE`.
+MIT, see `LICENSE`. The file `sr3_reader.py` is based on
+[sr3_reader](https://github.com/nikolai-andrianov/sr3_reader), Copyright (c) 2023 Nikolai Andrianov,
+MIT License.
