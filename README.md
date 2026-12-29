@@ -7,9 +7,9 @@ The surrogates predict three fields from two-dimensional slices of CMG-GEM simul
 saturation, trapped-gas saturation and a five-class hysteresis state. Three neural operators
 (FNO, U-FNO, AFNO) are compared with a convolutional U-Net.
 
-> This version replaces the code of the first submission (July and August 2026). The simulations
-> were corrected and run again, and all models were trained again. Please do not use the earlier
-> version; it remains only in the commit history.
+> This version replaces the code of July and August 2026. All simulations were run again with
+> corrected decks, and all models were trained again. Please do not use the older version; it remains
+> only in the commit history.
 
 ## Contents
 
