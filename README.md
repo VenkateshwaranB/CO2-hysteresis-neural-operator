@@ -1,218 +1,161 @@
 # Fourier Neural Operator Surrogates for Hysteretic Multiphase Flow in Heterogeneous Geological CO2 Storage Reservoirs
 
-## co2-hysteresis-neural-operator
+Simulation decks and code of the manuscript under review at the International Journal of Greenhouse
+Gas Control.
 
-## Overview
+The surrogates predict three fields from two-dimensional slices of CMG-GEM simulations: gas
+saturation, trapped-gas saturation and a five-class hysteresis state. Three neural operators
+(FNO, U-FNO, AFNO) are compared with a convolutional U-Net.
 
-This repository contains the code used to generate synthetic heterogeneous reservoir cases, convert CMG-GEM simulation outputs into machine-learning datasets, train Fourier Neural Operator (FNO) surrogate models, and evaluate their performance for CO2–brine flow with hysteresis.
+> This version replaces the code of the first submission (July and August 2026). The simulations
+> were corrected and run again, and all models were trained again. Please do not use the earlier
+> version; it remains only in the commit history.
 
-The workflow supports three geological cases used in the manuscript:
-
-- **Case F**: fine-scale 2D homogeneous model.
-- **Case D**: heterogeneous porosity–permeability model with a single trapping law.
-- **Case M**: multi-lithofacies model with five rock types and lithofacies-dependent trapping laws.
-
-The surrogate models jointly predict:
-
-- gas saturation,
-- water saturation,
-- five-class hysteresis state.
-
-## Repository structure
+## Contents
 
 ```text
+decks/                 640 CMG-GEM input decks (.dat)
+  CASE_F/  F_RP  F_RPC     50 decks each
+  CASE_D/  D_RP  D_RPC     90 decks each
+  CASE_M/  M_RP  M_RPC     90 decks each
+  CASE_T/  T_RP  T_RPC     90 decks each
 hysteresis_fno/
-  __init__.py
-  config.py            # case definitions, timesteps, rock-type bounds, geometry
-  generate_decks.py    # writes CMG-GEM input decks from templates
-  sr3_reader.py        # reads CMG SR3 outputs
-  build_dataset.py     # converts SR3 / NPY outputs into 2D slice datasets
-  dataset.py           # PyTorch dataset utilities
-  models.py            # FNO, AFNO, and U-FNO implementations
-  losses.py            # training losses
-  physics.py           # physics-aware helpers
-  train.py             # model training entry point
-  evaluate.py          # evaluation and metrics
-
-base_3d.dat            # CMG template for 3D cases
-base_fine.dat          # CMG template for fine-scale case
-README.md
+  config.py            cases, grids, input channels, report steps, training settings
+  property_fields.py   porosity, permeability and rock type from their random seeds
+  extract.py           CMG-GEM output (.sr3) to arrays
+  build_dataset.py     arrays to training, validation and test slices
+  models.py            FNO, U-FNO, AFNO and U-Net
+  train.py             training
+  evaluate.py          scores by period, and grid transfer
+requirements.txt
 LICENSE
 ```
 
-## Requirements
+## Cases
 
-Recommended: Python 3.10 or newer.
+| case | grid | rock types | trapping laws | realizations |
+|---|---|---:|---:|---:|
+| F, fine vertical section | 50 x 1 x 200 | 1 | 1 | 50 |
+| D, field scale | 25 x 25 x 5 | 1 | 1 | 90 |
+| M, field scale, geology of Case D | 25 x 25 x 5 | 5 | 5 | 90 |
+| T, Case M on a finer lateral grid | 44 x 44 x 5 | 5 | 5 | 90 |
 
-Install dependencies with:
+Each case is run under two physics settings. `RP` has relative permeability hysteresis and no
+capillary pressure. `RPC` adds capillary pressure with separate drainage and imbibition branches.
+CO2 is injected for 25 years, followed by 125 years without injection. The results are written at
+161 report steps.
+
+A deck name such as `M_RPC_R012_P10.dat` gives the case, the physics setting, the realization and
+the porosity scenario (P10, P50 or P90).
+
+**Deck comments.** The first six comment lines describe the deck. In Cases D, M and T, the comment
+block below them (mean porosity, grain size, seed, rock-type counts) was copied from realization
+000 and does not describe the deck. The simulator ignores it. The property arrays in the deck are
+the ones that were simulated, and `property_fields.py` draws them again.
+
+## Installation
+
+Python 3.10 or newer:
 
 ```bash
+git clone https://github.com/VenkateshwaranB/CO2-hysteresis-neural-operator.git
+cd CO2-hysteresis-neural-operator
 pip install -r requirements.txt
 ```
 
-If a pinned environment file is not yet provided, install at least the core scientific stack required by the repository, such as:
+The simulations need CMG-GEM, which is commercial software. Run all commands below from the
+repository folder.
+
+## Workflow
+
+**1. Property fields (optional).** Compare the decks with fields drawn from the random seeds:
 
 ```bash
-pip install numpy scipy pandas matplotlib torch
+python -m hysteresis_fno.property_fields --check decks/CASE_M/M_RP
 ```
 
-## External dependency
+**2. Simulation.** Run the decks with CMG-GEM and keep each `.sr3` file beside its deck.
 
-Full end-to-end reproduction requires **CMG-GEM**, which is proprietary commercial software. This repository includes the Python utilities for preparing simulation decks and post-processing simulator outputs, but CMG-GEM itself must be installed separately.
-
-## End-to-end workflow
-
-### 1. Generate CMG-GEM decks
-
-Use the deck-generation utilities to create simulator input files for the target case and physics setting.
-
-Example:
+**3. Extraction.**
 
 ```bash
-python -m hysteresis_fno.generate_decks --case D --physics RP --out decks/D_RP
-python -m hysteresis_fno.generate_decks --case M --physics RPC --out decks/M_RPC
+python -m hysteresis_fno.extract --root decks/CASE_M --out cubes
 ```
 
-### 2. Run CMG-GEM externally
+Steps 2 and 3 can be skipped with the extracted arrays of the data deposit (see Data). In step 4,
+`--root` is then `02_cubes/FIELD_D_M_T` for Cases D, M and T and `02_cubes/CASE_F` for Case F.
 
-Run the generated `.dat` decks in CMG-GEM to produce `.sr3` output files.
-
-### 3. Extract simulator outputs to NumPy arrays
-
-`build_dataset.py` provides an SR3 extraction helper:
-
-```python
-from hysteresis_fno.build_dataset import extract_from_sr3
-
-extract_from_sr3(
-    "path/to/run.sr3",
-    "CMG_OUTPUTS/D_RP_NPY",
-    tag="realization_001"
-)
-```
-
-This writes arrays such as:
-
-- `SG_<tag>.npy`
-- `SW_<tag>.npy`
-- `POROS_<tag>.npy`
-- `PERMI_<tag>.npy`
-- `PERMK_<tag>.npy` (optional fallback)
-
-## 4. Build 2D slice datasets
-
-Create train/test arrays from the extracted simulator outputs:
+**4. Training slices.** Horizontal slices for the field cases and vertical slices for Case F:
 
 ```bash
-python -m hysteresis_fno.build_dataset \
-  --npy CMG_OUTPUTS/D_RP_NPY \
-  --out datasets/D_RP_vertical \
-  --case D \
-  --physics RP \
-  --orientation vertical \
-  --scenario both \
-  --test-frac 0.2
+python -m hysteresis_fno.build_dataset --families M_RP --channels 6 7 --root cubes --out tensors
+python -m hysteresis_fno.build_dataset --families F_RP --channels 5 --orientation vertical --root cubes --out tensors
 ```
 
-Outputs:
+The split is by realization: 66 for training, 12 for validation and 12 for testing in the field
+cases. Case F has 36, 7 and 7 under `RP`. Under `RPC` two of its 50 runs did not converge and are
+left out. A training set takes about 1 to 4 GB.
 
-- `X_train.npy`, `Y_train.npy`
-- `X_test.npy`, `Y_test.npy`
+| channels | input |
+|---:|---|
+| 5 | porosity, log permeability, injector, kv/kh, time step (Case F) |
+| 6 | the same with the layer index (Cases D, M and T) |
+| 7 | the same with the rock type (Cases M and T) |
 
-### Input channels
-
-Channels are stacked in fixed order:
-
-1. porosity,
-2. log-permeability,
-3. injector indicator,
-4. vertical anisotropy ratio,
-5. layer index (Cases D and M only),
-6. normalized timestep,
-7. rock type (Case M only).
-
-### Targets
-
-Targets are stacked as:
-
-1. gas saturation,
-2. water saturation,
-3. hysteresis class.
-
-## 5. Train a model
-
-Example:
+**5. Training.** The defaults are the settings of Table 3:
 
 ```bash
-python -m hysteresis_fno.train \
-  --data datasets/D_RP_vertical \
-  --model fno \
-  --epochs 100 \
-  --batch-size 16 \
-  --seed 0 \
-  --out runs/D_RP_vertical_fno
+python -m hysteresis_fno.train --tag M_RP_7ch_hor --arch ufno --seeds 0 1 2 3 4 --root tensors --out runs
+python -m hysteresis_fno.train --tag M_RP_7ch_hor --arch unet --seeds 0 1 2 --root tensors --out runs
 ```
 
-Supported architectures:
+`--arch` is `fno`, `ufno`, `afno` or `unet`. `fnoloc` is the FNO with 3 x 3 residual convolutions of
+Table S10e.
 
-- `fno`
-- `afno`
-- `ufno`
-
-## 6. Evaluate a trained model
-
-Example:
+**6. Evaluation.** Scores of the test set during injection, after shut-in and over both periods:
 
 ```bash
-python -m hysteresis_fno.evaluate \
-  --data datasets/D_RP_vertical \
-  --checkpoint runs/D_RP_vertical_fno/best.pt \
-  --out eval/D_RP_vertical_fno
+python -m hysteresis_fno.evaluate --checkpoint runs/M_RP_7ch_hor_ufno_b12_r2_norm1_s0.pth --root tensors
 ```
 
-## Hysteresis labeling
+The R2 values are computed inside the plume, where the simulated gas saturation exceeds 0.001. The
+accuracy of the hysteresis class is printed beside the accuracy of always predicting the most common
+class.
 
-The five-class hysteresis state is derived from water-saturation history using the threshold-based logic implemented in `identify_patterns` in `build_dataset.py`.
+**Grid transfer (Table 4).** The models use vertical slices, class weights and 25 epochs, with 12 or 8
+Fourier modes (`--modes 8`). A model of Case M is then applied to the grid of Case T, on the training
+geology that both cases share:
 
-Classes:
+```bash
+python -m hysteresis_fno.build_dataset --families M_RP T_RP --channels 6 7 --orientation vertical --root cubes --out tensors
+python -m hysteresis_fno.train --tag M_RP_6ch_ver --arch ufno --seeds 0 1 2 --epochs 25 --class-weight --root tensors --out runs
+python -m hysteresis_fno.evaluate --checkpoint runs/M_RP_6ch_ver_ufno_b12_r2_norm1_s0_cw.pth --root tensors --tag T_RP_6ch_ver --partition train
+```
 
-- 0: brine,
-- 1: primary drainage,
-- 2: first imbibition,
-- 3: second drainage,
-- 4: second imbibition.
+## Hysteresis classes
 
-The default hysteresis threshold is `1e-4`.
+`identify_patterns` in `build_dataset.py` derives the class of each cell from its water-saturation
+history. A change of more than 0.0001 counts as a reversal.
 
-## Reproducibility notes
+| 0 | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| brine | primary drainage | first imbibition | second drainage | second imbibition |
 
-- Train/test splits are generated at the realization level.
-- The default dataset split uses a seeded NumPy random generator with `seed=0`.
-- Rock type is assigned deterministically from porosity and permeability through `config.ROCK_TYPE_BOUNDS`.
-- The `--physics` argument should match the directory contents and simulator outputs used to build the dataset.
-- If RP and RPC datasets are stored separately, keep them in distinct input directories and use consistent naming.
+## Data
 
-## Data and outputs
+The extracted arrays of all realizations at the 161 report steps, the trained models and their run
+records will be deposited with Zenodo on acceptance of the manuscript. The DOI will be added here.
 
-This repository provides code for:
-
-- synthetic deck generation,
-- SR3 extraction,
-- dataset creation,
-- model training,
-- evaluation.
-
-Depending on repository size and licensing constraints, users may need separate access to:
-
-- CMG-GEM software,
-- raw `.sr3` outputs,
-- large derived `.npy` datasets,
-- trained checkpoints used in the manuscript.
-
-## Reproducibility statement
-
-This repository accompanies the manuscript and is intended to support reproducibility of the surrogate-modeling workflow. The code includes the main preprocessing, dataset-building, training, and evaluation scripts used in the study.
+The arrays of the deposit also hold a field named `hys`, written with a threshold of 0.001. It is not the
+class used in the paper, and this code does not read it.
 
 ## Citation
 
-If this repository is used, please cite the associated manuscript on hysteresis-aware Fourier Neural Operator surrogates for geological CO2 storage.
+Venkateshwaran, B., Haque, A.E., Siddiqui, N.A., Ramachandran, H., Ramkumar, M., Olutoki, J.O.,
+Yogi, I.B.S., Adeniyi, B. Fourier Neural Operator Surrogates for Hysteretic Multiphase Flow in
+Heterogeneous Geological CO2 Storage Reservoirs. International Journal of Greenhouse Gas Control,
+under review.
+
+## License
+
+MIT, see `LICENSE`.
