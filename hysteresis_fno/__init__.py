@@ -1,11 +1,9 @@
-"""Hysteresis-aware Fourier neural operator surrogate for CO2 storage.
+"""Neural operator surrogates of hysteretic CO2-brine flow.
 
-Predicts gas saturation, water saturation, and a 5-class hysteresis state on
-2-D slices, across three cases (F/D/M) and three temporal scenarios.
+property_fields.py  porosity, permeability and rock type from the random seeds
+extract.py          CMG-GEM output to arrays
+build_dataset.py    arrays to training slices
+models.py           FNO, U-FNO, AFNO and the U-Net control
+train.py            training
+evaluate.py         scores by period, and grid transfer
 """
-from . import config, dataset, losses, models
-
-# build_dataset and sr3_reader are data-prep tools, imported on demand
-# (run via `python -m hysteresis_fno.build_dataset`).
-__all__ = ["config", "dataset", "losses", "models"]
-__version__ = "1.0.0"

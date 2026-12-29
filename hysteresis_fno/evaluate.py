@@ -1,73 +1,75 @@
-"""Evaluate a checkpoint on the held-out test set.
+"""Scores of a trained model by period, and grid transfer.
 
-Reports R2, MAE and RMSE for gas and water saturation, and accuracy for the
-5-class hysteresis state.
+    python -m hysteresis_fno.evaluate --checkpoint runs/M_RP_7ch_hor_ufno_b12_r2_norm1_s0.pth --root tensors
+
+prints the scores of the test set during injection, after shut-in and over both periods.
+The row "both" is the score of Table 3.
+
+Grid transfer (Tables 4 and S9) applies a model to the data of another grid. The geology is the
+training geology of both cases, so that only the grid changes:
+
+    python -m hysteresis_fno.evaluate --checkpoint runs/M_RP_6ch_ver_ufno_b12_r2_norm1_s0.pth \\
+           --root tensors --tag T_RP_6ch_ver --partition train
+
+The .json written by train.py must lie beside the checkpoint. The normalization is always that of
+the data the model was trained on.
 """
 import argparse
-import csv
+import json
+import os
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
 
-from . import config
-from .dataset import load_split
-from .models import build_model
-
-
-def _metrics(p, t):
-    r2 = 1.0 - ((p - t) ** 2).sum() / max(((t - t.mean()) ** 2).sum(), 1e-9)
-    return dict(r2=round(float(r2), 4),
-                mae=round(float(np.abs(p - t).mean()), 6),
-                rmse=round(float(np.sqrt(((p - t) ** 2).mean())), 6))
+from .config import INJ_END_STEP, NT, WITHHELD_STEPS
+from .models import build
+from .train import predict, scores
 
 
-def run(ckpt_path, data_root, scenario=None):
-    ckpt = torch.load(ckpt_path, map_location="cpu")
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    scenario = scenario or ckpt.get("scenario", "both")
-    model = build_model(ckpt["arch"], ckpt["in_channels"], *ckpt["modes"], ckpt["width"])
-    model.load_state_dict(ckpt["model"])
-    model.to(device).eval()
+def load_model(checkpoint, dev="cpu"):
+    with open(checkpoint[:-4] + ".json") as fh:
+        rec = json.load(fh)
+    net = build(rec["arch"], *rec["modes"], rec["width"], rec["in_channels"])
+    net.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True))
+    return net.to(dev).eval(), rec
 
-    # three-way split: the last element is the held-out test partition, which the
-    # training loop never consulted for model selection
-    *_, test_ds = load_split(data_root, ckpt["case"], ckpt["physics"],
-                            ckpt["orientation"], scenario)
-    loader = DataLoader(test_ds, batch_size=config.BATCH_SIZE)
-    sg_p, sg_t, sw_p, sw_t, hy_p, hy_t = [], [], [], [], [], []
-    with torch.no_grad():
-        for X, Y in loader:
-            sat, hys = model(X.to(device))
-            sg_p.append(sat[:, 0].cpu().numpy()); sg_t.append(Y[:, 0].numpy())
-            sw_p.append(sat[:, 1].cpu().numpy()); sw_t.append(Y[:, 1].numpy())
-            hy_p.append(hys.argmax(1).cpu().numpy()); hy_t.append(Y[:, 2].numpy())
-    sg = _metrics(np.concatenate(sg_p).ravel(), np.concatenate(sg_t).ravel())
-    sw = _metrics(np.concatenate(sw_p).ravel(), np.concatenate(sw_t).ravel())
-    hys_acc = float((np.concatenate(hy_p).ravel()
-                     == np.concatenate(hy_t).ravel().astype(int)).mean())
 
-    rows = [dict(field="SG", **sg), dict(field="SW", **sw),
-            dict(field="hysteresis", r2=round(hys_acc, 4), mae="", rmse="")]
-    for r in rows:
-        print(r)
-    out = ckpt_path.replace("best.pt", "eval.csv")
-    with open(out, "w", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=["field", "r2", "mae", "rmse"])
-        w.writeheader()
-        w.writerows(rows)
-    print(f"-> {out}")
-    return rows
+def report_steps(partition, n):
+    """Report step of each of the n slices of a partition."""
+    steps = {"test": range(NT), "test_time": WITHHELD_STEPS}.get(
+        partition, [t for t in range(NT) if t not in set(WITHHELD_STEPS)])
+    return np.resize(np.array(list(steps)), n)
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--ckpt", required=True)
-    ap.add_argument("--data", default="data")
-    ap.add_argument("--scenario", default=None, choices=list(config.SCENARIOS),
-                    help="defaults to the scenario the checkpoint was trained on")
-    args = ap.parse_args()
-    run(args.ckpt, args.data, args.scenario)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--checkpoint", required=True)
+    ap.add_argument("--root", required=True, help="folder written by build_dataset.py")
+    ap.add_argument("--tag", help="data to score; default: the data set of the model")
+    ap.add_argument("--partition", default="test", choices=["test", "test_time", "train", "val"])
+    ap.add_argument("--out", help="write the scores to this .json")
+    a = ap.parse_args()
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    net, rec = load_model(a.checkpoint, dev)
+    tag = a.tag or rec["tag"]
+    z = np.load(os.path.join(a.root, rec["tag"] + "_norm.npz"))
+    X, Y = (np.load(os.path.join(a.root, "%s_%s_%s.npy" % (tag, a.partition, k))) for k in "XY")
+    sat, cls = predict(net, X, dev, z["mean"], z["std"])
+    step = report_steps(a.partition, len(X))
+
+    print("%s on %s, %s partition" % (os.path.basename(a.checkpoint), tag, a.partition))
+    print("%-15s %9s %9s %9s %11s %9s %9s" % ("period", "gas R2", "RMSE", "MAE", "trapped R2", "accuracy", "majority"))
+    out = {}
+    for name, sel in (("injection", step <= INJ_END_STEP), ("post-injection", step > INJ_END_STEP),
+                      ("both", step >= 0)):
+        s = out[name] = scores(sat[sel], cls[sel], Y[sel])
+        print("%-15s %9.4f %9.4f %9.4f %11.4f %9.4f %9.4f" % (
+            name, s["r2_SG_plume"], s["rmse_SG_plume"], s["mae_SG"], s["r2_SGDTHY_plume"], s["accuracy"],
+            s["majority_baseline_acc"]))
+    if a.out:
+        with open(a.out, "w") as fh:
+            json.dump(dict(checkpoint=os.path.basename(a.checkpoint), tag=tag, partition=a.partition, scores=out),
+                      fh, indent=1)
 
 
 if __name__ == "__main__":

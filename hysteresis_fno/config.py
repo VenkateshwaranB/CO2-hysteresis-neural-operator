@@ -1,78 +1,28 @@
-"""Study configuration: cases, scenarios, channels, grids.
+"""Settings of the study: cases, grids, input channels, report steps and training defaults."""
 
-The study is organised around three **cases** of increasing geological
-complexity, run under two rock-fluid physics settings, and sampled over three
-temporal **scenarios**. "Case" and "scenario" are the only structural terms;
-the three architectures (FNO, U-FNO, AFNO) are variants trained on every
-case/scenario, not a separate axis.
+# Case and physics setting -> grid (NI, NJ, NK).
+# RP: relative permeability hysteresis. RPC: capillary pressure with hysteresis added.
+FAMILIES = {"F_RP": (50, 1, 200), "F_RPC": (50, 1, 200),
+            "D_RP": (25, 25, 5), "D_RPC": (25, 25, 5),
+            "M_RP": (25, 25, 5), "M_RPC": (25, 25, 5),
+            "T_RP": (44, 44, 5), "T_RPC": (44, 44, 5)}
 
-  Case F (fine)   50x200 homogeneous vertical section, 1 rock type
-  Case D (field)  25x25x5 heterogeneous phi,k, 1 rock type
-  Case M (multi)  25x25x5 heterogeneous, 5 rock types
-
-Physics settings: RP (relative-permeability hysteresis) and RPC (+ capillary
-pressure hysteresis). Case F is RP only.
-"""
-
-# --- cases ------------------------------------------------------------------
-CASES = {
-    "F": dict(name="fine",  nx=50, ny=1,  nz=200, n_rock_types=1,
-              in_channels=5, orientations=["vertical"], physics=["RP"]),
-    "D": dict(name="field", nx=25, ny=25, nz=5,   n_rock_types=1,
-              in_channels=6, orientations=["vertical", "horizontal"],
-              physics=["RP", "RPC"]),
-    "M": dict(name="multi", nx=25, ny=25, nz=5,   n_rock_types=5,
-              in_channels=7, orientations=["vertical", "horizontal"],
-              physics=["RP", "RPC"]),
-}
-
-ARCHITECTURES = ["fno", "ufno", "afno"]
-
-# --- input channels ---------------------------------------------------------
-# Fixed order. Channel 3 is the vertical anisotropy ratio kv/kh.
+# Input channels. Case F has no layer index, because its sections have one position along j.
+# The rock type is used in Cases M and T only.
 CHANNELS = {
     5: ["porosity", "log_perm", "injector", "kv_kh", "timestep"],
     6: ["porosity", "log_perm", "injector", "kv_kh", "layer", "timestep"],
     7: ["porosity", "log_perm", "injector", "kv_kh", "layer", "timestep", "rock_type"],
 }
-KVKH_CHANNEL = 3             # channel carrying kv/kh
-KVKH_VALUE = 0.1            # PERMK = 0.1 * PERMI in the decks -> kv/kh = 0.1
 
-# outputs: (SG, SW, hysteresis-class)
-OUTPUT_CHANNELS = ["SG", "SW", "hysteresis"]
-N_HYS_CLASSES = 5             # brine, primary drainage, 1st imb, 2nd drain, 2nd imb
+# Targets: gas saturation, dynamic trapped-gas saturation (CMG-GEM SGDTHY) and the class.
+TARGETS = ["SG", "SGDTHY", "hysteresis_class"]
+CLASSES = ["brine", "primary drainage", "first imbibition", "second drainage", "second imbibition"]
+HYS_THRESHOLD = 1e-4        # change in water saturation that counts as a reversal
+PLUME = 1e-3                # gas saturation above which a cell belongs to the plume
 
-# --- dataset build: injector cell and rock-type classification --------------
-# Injector index in the 2-D slice, from each case's well placement.
-INJECTOR = {
-    "F": dict(vertical=(0, 0)),                     # updip column of the section
-    "D": dict(vertical=(12, 4), horizontal=(12, 12)),
-    "M": dict(vertical=(12, 4), horizontal=(12, 12)),
-}
-# (phi, k) thresholds -> RT1..RT5 (multi only), matching
-# simulation/generate_decks.py: classify_rock_types.
-ROCK_TYPE_BOUNDS = [
-    (1, 0.15, 200.0),      # RT1 channel sand : phi > 0.15 and k > 200
-    (2, 0.12, 100.0),      # RT2 clean sand
-    (3, 0.09, 30.0),       # RT3 silty sand
-    (4, 0.06, 5.0),        # RT4 silt
-]                          # else RT5 shale
-
-# --- Fourier modes per slice grid -------------------------------------------
-def modes_for(grid_h, grid_w):
-    """(modes1, modes2), capped by the Nyquist limit of each axis."""
-    return min(12, grid_h // 2), max(1, min(12, grid_w // 2))
-
-# --- temporal scenarios (day ranges over the 150-year lifecycle) ------------
-# injection: 0-25 yr; withdrawal: post-injection monitoring; both: full cycle.
-SCENARIOS = {
-    "injection":  {"start": 0,    "end": 9132},
-    "withdrawal": {"start": 9497, "end": 54787},
-    "both":       {"start": 0,    "end": 54787},
-}
-
-# the 161 report-step days (monthly through year 1, annually thereafter)
-ALL_TIMESTEPS = [
+# Day of each of the 161 report steps: monthly in the first year, then yearly to 150 years.
+REPORT_DAYS = [
     0, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 366, 731, 1096, 1461,
     1827, 2192, 2557, 2922, 3288, 3653, 4018, 4383, 4749, 5114, 5479, 5844,
     6210, 6575, 6940, 7305, 7671, 8036, 8401, 8766, 9132, 9497, 9862, 10227,
@@ -90,41 +40,25 @@ ALL_TIMESTEPS = [
     50769, 51134, 51500, 51865, 52230, 52595, 52961, 53326, 53691, 54056,
     54422, 54787,
 ]
+NT = len(REPORT_DAYS)
+INJ_END_STEP = 35           # day 9132, the last report step before shut-in
 
-# Report steps held out from training to test temporal generalisation.
-# Every entry below is asserted to exist in ALL_TIMESTEPS at import time: an entry
-# that is not an actual report step is silently never held out, which previously
-# let a claimed temporal holdout be reported without one ever taking effect.
-TEST_TIMESTEPS = {
-    "injection":  [243, 1461, 2557, 4749, 6210, 7305, 8766],
-    "withdrawal": [9862, 12054, 13515, 14976, 17167, 20820, 24472, 28125,
-                   31777, 35430, 39081, 42734, 46386, 50039, 53691],
-}
-TEST_TIMESTEPS["both"] = TEST_TIMESTEPS["injection"] + TEST_TIMESTEPS["withdrawal"]
+# Report steps withheld from training and validation, as days.
+WITHHELD_DAYS = [243, 1461, 2557, 4749, 6210, 7305, 8766,
+                 9862, 12054, 13515, 14976, 17167, 20820, 24472, 28125,
+                 31777, 35430, 39081, 42734, 46386, 50039, 53691]
+WITHHELD_STEPS = [i for i, d in enumerate(REPORT_DAYS) if d in set(WITHHELD_DAYS)]
 
-_missing = {k: [t for t in v if t not in set(ALL_TIMESTEPS)]
-            for k, v in TEST_TIMESTEPS.items()}
-assert not any(_missing.values()), (
-    f"TEST_TIMESTEPS contains steps absent from ALL_TIMESTEPS: {_missing}. "
-    "A held-out step that is not a report step is never actually held out.")
-del _missing
+# Split by realization, stratified by scenario (P10, P50, P90).
+TEST_FRAC = 0.15
+VAL_FRAC = 0.15             # of the realizations that are not in the test set
+SPLIT_SEED = 0
 
-# --- training ---------------------------------------------------------------
-# Realization-level split. The validation partition exists so the checkpoint is
-# selected without ever touching the test partition; selecting on test and then
-# reporting on test is leakage and biases every reported metric optimistically.
-TEST_FRAC = 0.20
-VAL_FRAC = 0.15          # fraction of the NON-test realizations used for selection
-SEED = 0
-WIDTH = 32
-EPOCHS = 50
-BATCH_SIZE = 12
+# Training settings of Table 3.
+MODES = 12
+WIDTH = {"fno": 32, "ufno": 32, "afno": 32, "unet": 36, "fnoloc": 32}
+BATCH = 12
 LR = 1e-3
-LR_STEP = 20
-LR_GAMMA = 0.5
-
-
-def scenario_timesteps(scenario):
-    """Report-step days that fall inside a scenario window."""
-    lo, hi = SCENARIOS[scenario]["start"], SCENARIOS[scenario]["end"]
-    return [t for t in ALL_TIMESTEPS if lo <= t <= hi]
+EPOCHS = 150
+PATIENCE = 15
+PLUME_BETA = 40.0           # extra weight of plume cells in the saturation loss

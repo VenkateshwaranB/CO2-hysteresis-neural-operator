@@ -1,19 +1,12 @@
-"""Neural operator architectures for the hysteresis surrogate.
+"""Networks of the paper. Each takes the input channels and returns two outputs:
 
-Three spectral architectures, each taking a lean input map and returning two
-heads in one forward pass:
+    saturations  (B, 2, H, W)  sigmoid: gas saturation and trapped-gas saturation
+    logits       (B, 5, H, W)  the five hysteresis classes
 
-    saturations         (B, 2, H, W)  sigmoid  -> gas and water saturation
-    hysteresis_logits   (B, 5, H, W)           -> 5-class hysteresis state
-
-FNO   Li et al. (2021)   four spectral layers, each with a 1x1 conv skip.
-U-FNO Wen et al. (2022)  three spectral layers, each with a U-Net skip branch.
-AFNO  Guibas et al. (2022) four residual spectral blocks.
-
-The sigmoid on the saturation head keeps SG, SW in [0, 1] by construction, and
-the two-head design ties the categorical hysteresis state to the saturation
-regression. The grid stays fixed through the network (no down/upsampling of the
-field).
+FNO     Li et al. (2021)     four spectral layers with 1 x 1 convolutions beside them
+U-FNO   Wen et al. (2022)    three spectral layers with a convolutional block beside them
+AFNO    Guibas et al. (2022) four residual blocks with a shared network in Fourier space
+U-Net   convolutional control without a spectral layer
 """
 import torch
 import torch.nn as nn
@@ -51,7 +44,7 @@ class SpectralConv2d(nn.Module):
 
 
 class FNO2D(nn.Module):
-    """Standard FNO: four spectral layers with 1x1 conv skips."""
+    """FNO: four spectral layers with 1 x 1 convolutions."""
 
     def __init__(self, modes1, modes2, width, in_channels):
         super().__init__()
@@ -84,23 +77,41 @@ class FNO2D(nn.Module):
         return saturations, hysteresis_logits
 
 
+class FNO2D_Local(nn.Module):
+    """FNO with 3 x 3 in place of 1 x 1 convolutions beside the spectral layers (Table S10e)."""
+
+    def __init__(self, modes1, modes2, width, in_channels):
+        super().__init__()
+        self.width = width
+        self.fc0 = nn.Linear(in_channels, width)
+        self.convs = nn.ModuleList([SpectralConv2d(width, width, modes1, modes2)
+                                    for _ in range(4)])
+        self.ws = nn.ModuleList([nn.Conv2d(width, width, 3, padding=1)
+                                 for _ in range(4)])
+        self.fc1 = nn.Linear(width, 128)
+        self.fc_saturation = nn.Linear(128, 2)
+        self.fc_hysteresis = nn.Linear(128, 5)
+
+    def forward(self, x):
+        x = self.fc0(x.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+        for i, (c, w) in enumerate(zip(self.convs, self.ws)):
+            x = c(x) + w(x)
+            if i < 3:
+                x = F.gelu(x)
+        x = F.gelu(self.fc1(x.permute(0, 2, 3, 1)))
+        return (torch.sigmoid(self.fc_saturation(x)).permute(0, 3, 1, 2),
+                self.fc_hysteresis(x).permute(0, 3, 1, 2))
+
+
 class AFNOBlock(nn.Module):
-    """Adaptive Fourier Neural Operator block (Guibas et al., 2022).
+    """One AFNO block.
 
-    Unlike the plain spectral convolution, the token mixing here is a two-layer
-    channel MLP applied *in the Fourier domain*, followed by a soft-shrinkage
-    that sparsifies the spectrum — that shrinkage is the "adaptive" part, and it
-    is what distinguishes AFNO from FNO.
-
-    The MLP acts on the real and imaginary parts jointly (a complex-valued weight
-    is equivalent to a real 2x2 block acting on (Re, Im)), with GELU between the
-    two layers so the block is genuinely nonlinear. An earlier version of this
-    class applied a single linear spectral weight with no activation, which made
-    the whole AFNO trunk an affine map and did not implement the mechanism the
-    method is named for.
+    A two-layer complex network acts on the retained Fourier coefficients and is shared by all
+    modes. Soft shrinkage then sets small coefficients to zero; the threshold is `sparsity`
+    times the mean coefficient magnitude of each sample.
     """
 
-    def __init__(self, dim, modes1, modes2, hidden_ratio=1.0, sparsity=0.01):
+    def __init__(self, dim, modes1, modes2, hidden_ratio=1.0, sparsity=0.5):
         super().__init__()
         self.modes1, self.modes2 = modes1, modes2
         self.sparsity = sparsity
@@ -116,26 +127,27 @@ class AFNOBlock(nn.Module):
         """GELU applied to the real and imaginary parts separately."""
         return torch.complex(F.gelu(z.real), F.gelu(z.imag))
 
-    def _csoftshrink(self, z):
-        """Soft-thresholding: drives small spectral coefficients to exactly zero."""
-        return torch.complex(F.softshrink(z.real, self.sparsity),
-                             F.softshrink(z.imag, self.sparsity))
+    def _shrink(self, z):
+        dims = tuple(range(1, z.ndim))
+        thr = self.sparsity * z.abs().mean(dim=dims, keepdim=True).clamp_min(1e-12)
+        cut = lambda x: torch.sign(x) * (x.abs() - thr).clamp_min(0.0)
+        return torch.complex(cut(z.real), cut(z.imag))
 
     def _mlp(self, block):                       # block: (B, C, m1, m2)
         z = torch.einsum("bcxy,cd->bdxy", block, self.w1) + self.b1[None, :, None, None]
         z = self._cgelu(z)
         z = torch.einsum("bdxy,dc->bcxy", z, self.w2) + self.b2[None, :, None, None]
-        return self._csoftshrink(z)
+        return self._shrink(z)
 
     def forward(self, x):
         residual = x
         _, _, H, W = x.shape
-        x_ft = torch.fft.rfft2(x)
+        x_ft = torch.fft.rfft2(x, norm="ortho")
         out_ft = torch.zeros_like(x_ft)
         m1, m2 = self.modes1, self.modes2
         out_ft[:, :, :m1, :m2] = self._mlp(x_ft[:, :, :m1, :m2])
         out_ft[:, :, -m1:, :m2] = self._mlp(x_ft[:, :, -m1:, :m2])
-        return torch.fft.irfft2(out_ft, s=(H, W)) + residual
+        return torch.fft.irfft2(out_ft, s=(H, W), norm="ortho") + residual
 
 
 class AFNO2D(nn.Module):
@@ -179,7 +191,7 @@ class UNet_Block(nn.Module):
 
 
 class UFNO2D(nn.Module):
-    """U-FNO: three spectral layers each summed with a 1x1 conv and a U-Net skip."""
+    """U-FNO: three spectral layers, each with a 1 x 1 convolution and a convolutional block."""
 
     def __init__(self, modes1, modes2, width, in_channels):
         super().__init__()
@@ -211,11 +223,47 @@ class UFNO2D(nn.Module):
         return saturations, hysteresis_logits
 
 
-_MODELS = {"fno": FNO2D,
-           "ufno": UFNO2D,
-           "afno": AFNO2D}
+class UNet2D(nn.Module):
+    """Convolutional encoder and decoder with two levels, the control without a spectral layer.
+
+    `modes1` and `modes2` are accepted and not used, so all networks are built the same way.
+    """
+
+    def __init__(self, modes1, modes2, width, in_channels):
+        super().__init__()
+        w1, w2, w3 = width, 2 * width, 4 * width
+        self.stem = nn.Sequential(nn.Conv2d(in_channels, w1, 3, padding=1),
+                                  nn.GELU(), UNet_Block(w1))
+        self.down1 = nn.Sequential(nn.Conv2d(w1, w2, 3, stride=2, padding=1),
+                                   nn.GELU(), UNet_Block(w2))
+        self.down2 = nn.Sequential(nn.Conv2d(w2, w3, 3, stride=2, padding=1),
+                                   nn.GELU(), UNet_Block(w3))
+        self.up2 = nn.Conv2d(w3, w2, 3, padding=1)
+        self.dec2 = nn.Sequential(nn.Conv2d(2 * w2, w2, 3, padding=1),
+                                  nn.GELU(), UNet_Block(w2))
+        self.up1 = nn.Conv2d(w2, w1, 3, padding=1)
+        self.dec1 = nn.Sequential(nn.Conv2d(2 * w1, w1, 3, padding=1),
+                                  nn.GELU(), UNet_Block(w1))
+        self.fc1 = nn.Linear(w1, 128)
+        self.fc_saturation = nn.Linear(128, 2)
+        self.fc_hysteresis = nn.Linear(128, 5)
+
+    def forward(self, x):
+        e1 = self.stem(x)
+        e2 = self.down1(e1)
+        e3 = self.down2(e2)
+        d2 = self.up2(F.interpolate(e3, size=e2.shape[-2:], mode="nearest"))
+        d2 = self.dec2(torch.cat([d2, e2], dim=1))
+        d1 = self.up1(F.interpolate(d2, size=e1.shape[-2:], mode="nearest"))
+        d1 = self.dec1(torch.cat([d1, e1], dim=1))
+        h = F.gelu(self.fc1(d1.permute(0, 2, 3, 1)))
+        saturations = torch.sigmoid(self.fc_saturation(h)).permute(0, 3, 1, 2)
+        hysteresis_logits = self.fc_hysteresis(h).permute(0, 3, 1, 2)
+        return saturations, hysteresis_logits
 
 
-def build_model(name, in_channels, modes1, modes2, width):
-    """Return one architecture by name ('fno' | 'ufno' | 'afno')."""
-    return _MODELS[name](modes1, modes2, width, in_channels)
+NETWORKS = {"fno": FNO2D, "ufno": UFNO2D, "afno": AFNO2D, "unet": UNet2D, "fnoloc": FNO2D_Local}
+
+
+def build(name, modes1, modes2, width, in_channels):
+    return NETWORKS[name](modes1, modes2, width, in_channels)

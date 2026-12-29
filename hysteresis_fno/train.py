@@ -1,210 +1,165 @@
-"""Train one surrogate: case x physics x orientation x scenario x architecture."""
+"""Training. The defaults are the settings of Table 3.
+
+    python -m hysteresis_fno.train --tag M_RP_7ch_hor --arch ufno --seeds 0 1 2 3 4 --root tensors --out runs
+
+The loss is the mean squared error of the two saturations, with a larger weight in the plume,
+plus the cross-entropy of the hysteresis class. The checkpoint with the best plume-restricted R2
+of gas saturation on the validation set is kept and then scored on the test set. Each run writes
+its weights (.pth) and a record of settings and scores (.json).
+"""
 import argparse
-import csv
 import json
 import os
+import time
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+import torch.nn as nn
 
-from . import config
-from .dataset import load_split
-from .losses import SaturationHysteresisLoss
-from .models import build_model
+from . import config as C
+from .models import NETWORKS, build
 
 
-PLUME_THRESHOLD = 0.02       # a cell counts as invaded once S_g exceeds this
+def load(root, tag):
+    z = np.load(os.path.join(root, tag + "_norm.npz"))
+    data = {p: tuple(np.load(os.path.join(root, "%s_%s_%s.npy" % (tag, p, a))) for a in "XY")
+            for p in ("train", "val", "test")}
+    return data, z["mean"], z["std"]
 
 
-def _r2(pred, true):
-    ss_res = ((pred - true) ** 2).sum()
-    ss_tot = ((true - true.mean()) ** 2).sum()
-    return float(1.0 - ss_res / max(ss_tot, 1e-9))
+def batches(X, Y, size, dev, mean, std, rng=None):
+    order = np.arange(len(X)) if rng is None else rng.permutation(len(X))
+    m = torch.from_numpy(mean[None, :, None, None]).to(dev)
+    s = torch.from_numpy(std[None, :, None, None]).to(dev)
+    for i in range(0, len(X), size):
+        j = np.sort(order[i:i + size])
+        x = (torch.from_numpy(X[j]).to(dev) - m) / s
+        y = torch.from_numpy(Y[j]).to(dev)
+        yield x, y[:, :2], y[:, 2].long()
 
 
-def evaluate(model, loader, criterion, device, n_classes=config.N_HYS_CLASSES):
-    """Metrics over a partition.
+def r2(p, t, mask=None):
+    if mask is not None:
+        p, t = p[mask], t[mask]
+    ss = float(((t - t.mean()) ** 2).sum()) if t.size else 0.0
+    return 1.0 - float(((t - p) ** 2).sum()) / ss if ss > 0 else float("nan")
 
-    Both whole-domain and plume-restricted figures are returned. Most cells in a
-    centre-injection domain never see CO2 over 150 years, so a whole-domain R2 is
-    largely measuring "did you correctly predict zero", and a classifier that
-    answers "brine" everywhere scores the brine fraction. The plume-restricted
-    figures, the majority-class baseline, and macro-F1 are what separate a useful
-    model from a trivial one.
-    """
-    model.eval()
-    loss_sum, n = 0.0, 0
-    sg_p, sg_t, sw_p, sw_t, hy_p, hy_t = [], [], [], [], [], []
-    with torch.no_grad():
-        for X, Y in loader:
-            X, Y = X.to(device), Y.to(device)
-            sat, hys = model(X)
-            loss, _, _ = criterion(sat, hys, Y)
-            loss_sum += float(loss) * X.shape[0]
-            n += X.shape[0]
-            sg_p.append(sat[:, 0].cpu().numpy()); sg_t.append(Y[:, 0].cpu().numpy())
-            sw_p.append(sat[:, 1].cpu().numpy()); sw_t.append(Y[:, 1].cpu().numpy())
-            hy_p.append(hys.argmax(1).cpu().numpy()); hy_t.append(Y[:, 2].cpu().numpy())
-    sg_p, sg_t = np.concatenate(sg_p).ravel(), np.concatenate(sg_t).ravel()
-    sw_p, sw_t = np.concatenate(sw_p).ravel(), np.concatenate(sw_t).ravel()
-    hy_p = np.concatenate(hy_p).ravel()
-    hy_t = np.concatenate(hy_t).ravel().astype(int)
 
-    m = sg_t > PLUME_THRESHOLD                     # invaded cells only
-    out = dict(val_loss=loss_sum / max(n, 1),
-               r2_sg=_r2(sg_p, sg_t), r2_sw=_r2(sw_p, sw_t),
-               mae_sg=float(np.abs(sg_p - sg_t).mean()),
-               rmse_sg=float(np.sqrt(((sg_p - sg_t) ** 2).mean())),
-               plume_frac=float(m.mean()),
-               hys_acc=float((hy_p == hy_t).mean()))
-    out["r2_sg_plume"] = _r2(sg_p[m], sg_t[m]) if m.any() else float("nan")
-    out["mae_sg_plume"] = float(np.abs(sg_p[m] - sg_t[m]).mean()) if m.any() else float("nan")
-
-    # classification against the trivial baseline
-    counts = np.bincount(hy_t, minlength=n_classes)
-    out["hys_majority_baseline"] = float(counts.max() / max(counts.sum(), 1))
-    nb = hy_t != 0                                  # non-brine: the informative part
-    out["hys_acc_plume"] = float((hy_p[nb] == hy_t[nb]).mean()) if nb.any() else float("nan")
-    f1s = []
-    for c in range(n_classes):
-        tp = float(((hy_p == c) & (hy_t == c)).sum())
-        fp = float(((hy_p == c) & (hy_t != c)).sum())
-        fn = float(((hy_p != c) & (hy_t == c)).sum())
-        if tp + fn == 0:
-            continue                                # class absent from this split
-        prec = tp / (tp + fp) if tp + fp else 0.0
-        rec = tp / (tp + fn)
-        f1s.append(2 * prec * rec / (prec + rec) if prec + rec else 0.0)
-    out["hys_macro_f1"] = float(np.mean(f1s)) if f1s else float("nan")
+def scores(sat, cls, Y):
+    """Scores of predicted saturations (n, 2, H, W) and classes (n, H, W) against Y (n, 3, H, W)."""
+    true = Y[:, 2].astype(np.int8)
+    plume = Y[:, 0] > C.PLUME
+    out = {}
+    for i, name in enumerate(C.TARGETS[:2]):
+        p, t = sat[:, i], Y[:, i]
+        out["r2_%s_plume" % name] = r2(p, t, plume)
+        out["r2_%s_whole" % name] = r2(p, t)
+        out["rmse_%s_plume" % name] = float(np.sqrt(((p - t)[plume] ** 2).mean())) if plume.any() else float("nan")
+        out["mae_%s" % name] = float(np.abs(p - t).mean())
+    out["accuracy"] = float((cls == true).mean())
+    out["majority_baseline_acc"] = float(np.bincount(true.ravel()).max() / true.size)
+    out["f1_per_class"] = []
+    for k in range(len(C.CLASSES)):
+        tp, n = float(((cls == k) & (true == k)).sum()), float((cls == k).sum() + (true == k).sum())
+        out["f1_per_class"].append(2 * tp / n if (true == k).any() else float("nan"))
     return out
 
 
-def confusion(model, loader, device, n_classes=config.N_HYS_CLASSES):
-    """Hysteresis confusion matrix, rows = true class, columns = predicted."""
-    model.eval()
-    cm = np.zeros((n_classes, n_classes), dtype=np.int64)
-    with torch.no_grad():
-        for X, Y in loader:
-            pred = model(X.to(device))[1].argmax(1).cpu().numpy().ravel()
-            true = Y[:, 2].numpy().ravel().astype(int)
-            np.add.at(cm, (true, pred), 1)
-    return cm
+@torch.no_grad()
+def predict(net, X, dev, mean, std, size=256):
+    net.eval()
+    sat, cls = [], []
+    for x, _, _ in batches(X, np.zeros((len(X), 3, 1, 1), np.float32), size, dev, mean, std):
+        s, h = net(x)
+        sat.append(s.cpu().numpy())
+        cls.append(h.argmax(1).cpu().numpy().astype(np.int8))
+    return np.concatenate(sat), np.concatenate(cls)
 
 
-def set_seed(seed):
-    """Seed every RNG the run depends on, so a run is reproducible."""
-    import random
-    random.seed(seed)
-    np.random.seed(seed)
+def run(tag, arch, seed, root, out, epochs=C.EPOCHS, batch=C.BATCH, width=None, modes=C.MODES,
+        beta=C.PLUME_BETA, class_weight=False, dev="cpu"):
     torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
+    np.random.seed(seed)
+    rng = np.random.default_rng(seed)
+    data, mean, std = load(root, tag)
+    _, channels, H, W = data["train"][0].shape
+    m1, m2 = max(min(modes, H // 2), 1), max(min(modes, W // 2), 1)     # Nyquist limit of each axis
+    width = width or C.WIDTH[arch]
+    net = build(arch, m1, m2, width, channels).to(dev)
+    opt = torch.optim.Adam(net.parameters(), lr=C.LR)
+    sch = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=max(3, C.PATIENCE // 3), factor=0.5)
+    weight = None
+    if class_weight:                                # inverse frequency, at most 6
+        n = np.bincount(data["train"][1][:, 2].astype(np.int64).ravel(), minlength=5).astype(np.float64)
+        w = np.where(n > 0, n.sum() / np.maximum(n, 1), 1.0)
+        weight = torch.tensor(np.clip(w / w.min(), 1.0, 6.0), dtype=torch.float32, device=dev)
+    ce = nn.CrossEntropyLoss(weight=weight)
 
+    def loss_of(x, y, c):
+        sat, logits = net(x)
+        w = 1.0 + beta * (y[:, 0:1] > C.PLUME).float()
+        return (w * (sat - y) ** 2).mean() + ce(logits, c)
 
-def run(data_root, case, physics, orientation, arch, scenario="both",
-        out_root="runs", epochs=config.EPOCHS, width=config.WIDTH, smoke=False,
-        seed=config.SEED):
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    set_seed(seed)
-    train_ds, val_ds, test_ds = load_split(data_root, case, physics, orientation, scenario)
-    H, W = train_ds.X.shape[-2:]
-    m1, m2 = config.modes_for(H, W)
-    in_ch = config.CASES[case]["in_channels"]
-    if smoke:
-        epochs, width = 1, 16
-
-    model = build_model(arch, in_ch, m1, m2, width).to(device)
-    n_params = sum(p.numel() for p in model.parameters())
-    print(f"{case}/{physics}/{orientation}/{arch}: {n_params/1e6:.2f}M params, "
-          f"grid {H}x{W}, modes ({m1},{m2}), {len(train_ds)} train, {device}")
-
-    opt = torch.optim.AdamW(model.parameters(), lr=config.LR, weight_decay=1e-5)
-    sched = torch.optim.lr_scheduler.StepLR(opt, config.LR_STEP, config.LR_GAMMA)
-    criterion = SaturationHysteresisLoss()
-    tl = DataLoader(train_ds, batch_size=config.BATCH_SIZE, shuffle=True, drop_last=True)
-    # selection runs on VALIDATION. The test loader is built here but is not
-    # consulted until training has finished, so the checkpoint is never chosen
-    # using the partition it is later scored on.
-    vl = DataLoader(val_ds, batch_size=config.BATCH_SIZE)
-    testl = DataLoader(test_ds, batch_size=config.BATCH_SIZE)
-    out = os.path.join(out_root, f"{case}_{physics}_{orientation}_{scenario}_{arch}")
-    os.makedirs(out, exist_ok=True)
-
-    best, history = float("inf"), []
-    for epoch in range(epochs):
-        model.train()
-        losses = []
-        for X, Y in tl:
-            if torch.isnan(X).any() or torch.isnan(Y).any():
-                continue
-            X, Y = X.to(device), Y.to(device)
+    best, state, bad, t0 = -1e9, None, 0, time.time()
+    for ep in range(epochs):
+        net.train()
+        for x, y, c in batches(*data["train"], batch, dev, mean, std, rng):
             opt.zero_grad()
-            sat, hys = model(X)
-            loss, _, _ = criterion(sat, hys, Y)
-            if torch.isnan(loss):
-                continue
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            loss_of(x, y, c).backward()
             opt.step()
-            losses.append(float(loss))
-            if smoke:
-                break
-        sched.step()
-        metrics = evaluate(model, vl, criterion, device)
-        tr = float(np.mean(losses)) if losses else float("inf")
-        history.append(dict(epoch=epoch, train_loss=tr, **metrics))
-        print(f"  epoch {epoch:3d}  train {tr:.4f}  val {metrics['val_loss']:.4f}  "
-              f"R2_SG {metrics['r2_sg']:.3f}  R2_SW {metrics['r2_sw']:.3f}  "
-              f"hys_acc {metrics['hys_acc']:.3f}")
-        if metrics["val_loss"] < best:
-            best = metrics["val_loss"]
-            torch.save(dict(model=model.state_dict(), case=case, physics=physics,
-                            orientation=orientation, scenario=scenario, arch=arch,
-                            width=width, modes=(m1, m2), in_channels=in_ch),
-                       os.path.join(out, "best.pt"))
+        net.eval()
+        with torch.no_grad():
+            val = float(np.mean([float(loss_of(*b)) for b in batches(*data["val"], batch, dev, mean, std)]))
+        score = scores(*predict(net, data["val"][0], dev, mean, std), data["val"][1])["r2_SG_plume"]
+        sch.step(val)
+        if score > best + 1e-6:
+            best, bad = score, 0
+            state = {k: v.detach().clone() for k, v in net.state_dict().items()}
+        else:
+            bad += 1
+        if ep % 10 == 0:
+            print("  epoch %3d  validation loss %.5f  plume R2 %.4f" % (ep, val, score), flush=True)
+        if bad >= C.PATIENCE:
+            break
+    if state:
+        net.load_state_dict(state)
 
-    with open(os.path.join(out, "history.csv"), "w", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=list(history[0]))
-        w.writeheader()
-        w.writerows(history)
-
-    # Final scoring: reload the checkpoint selected on validation and score it
-    # once on the held-out test partition.
-    ck = torch.load(os.path.join(out, "best.pt"), map_location=device)
-    model.load_state_dict(ck["model"])
-    test_metrics = evaluate(model, testl, criterion, device)
-    cm = confusion(model, testl, device)
-    np.savetxt(os.path.join(out, "confusion_test.csv"), cm, fmt="%d", delimiter=",")
-    with open(os.path.join(out, "test_metrics.json"), "w") as fh:
-        json.dump(dict(n_params=n_params, seed=seed, epochs=epochs, width=width,
-                       modes=[m1, m2], best_val_loss=best, **test_metrics), fh, indent=1)
-
-    print(f"  best val {best:.4f} (selected on validation) -> {out}")
-    print(f"  TEST  R2_SG {test_metrics['r2_sg']:.4f} "
-          f"(plume {test_metrics['r2_sg_plume']:.4f}, "
-          f"{100*test_metrics['plume_frac']:.1f}% of cells invaded)")
-    print(f"  TEST  hys acc {test_metrics['hys_acc']:.4f} "
-          f"(majority baseline {test_metrics['hys_majority_baseline']:.4f}, "
-          f"plume {test_metrics['hys_acc_plume']:.4f}, "
-          f"macro-F1 {test_metrics['hys_macro_f1']:.4f})")
-    return best
+    rec = scores(*predict(net, data["test"][0], dev, mean, std), data["test"][1])
+    rec.update(tag=tag, arch=arch, seed=seed, in_channels=channels, width=width, modes=[m1, m2], batch=batch,
+               plume_beta=beta, class_weight=class_weight, params=sum(p.numel() for p in net.parameters()),
+               epochs_run=ep + 1, minutes=round((time.time() - t0) / 60, 1))
+    name = "%s_%s_b%d_r2_norm1_s%d" % (tag, arch, batch, seed)      # the names of the data deposit
+    for suffix, changed in (("_m%d" % modes, modes != C.MODES), ("_w%d" % width, width != C.WIDTH[arch]),
+                            ("_b%g" % beta, beta != C.PLUME_BETA), ("_cw", class_weight)):
+        name += suffix if changed else ""
+    os.makedirs(out, exist_ok=True)
+    with open(os.path.join(out, name + ".json"), "w") as fh:
+        json.dump(rec, fh, indent=1)
+    torch.save(net.state_dict(), os.path.join(out, name + ".pth"))
+    return rec
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--data", default="data")
-    ap.add_argument("--case", required=True, choices=["F", "D", "M"])
-    ap.add_argument("--physics", default="RP", choices=["RP", "RPC"])
-    ap.add_argument("--orientation", default="vertical", choices=["vertical", "horizontal"])
-    ap.add_argument("--arch", required=True, choices=config.ARCHITECTURES)
-    ap.add_argument("--scenario", default="both", choices=list(config.SCENARIOS))
-    ap.add_argument("--epochs", type=int, default=config.EPOCHS)
-    ap.add_argument("--seed", type=int, default=config.SEED)
-    ap.add_argument("--smoke", action="store_true")
-    args = ap.parse_args()
-    run(args.data, args.case, args.physics, args.orientation, args.arch,
-        scenario=args.scenario, epochs=args.epochs, smoke=args.smoke,
-        seed=args.seed)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--tag", required=True, help="data set, for example M_RP_7ch_hor")
+    ap.add_argument("--arch", required=True, choices=list(NETWORKS))
+    ap.add_argument("--seeds", type=int, nargs="+", default=[0])
+    ap.add_argument("--root", required=True, help="folder written by build_dataset.py")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--epochs", type=int, default=C.EPOCHS)
+    ap.add_argument("--batch", type=int, default=C.BATCH)
+    ap.add_argument("--width", type=int, help="default 32, and 36 for the U-Net")
+    ap.add_argument("--modes", type=int, default=C.MODES)
+    ap.add_argument("--plume-beta", type=float, default=C.PLUME_BETA)
+    ap.add_argument("--class-weight", action="store_true", help="used for the grid-transfer models of Table 4")
+    a = ap.parse_args()
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    for seed in a.seeds:
+        print("%s  %s  seed %d  on %s" % (a.tag, a.arch, seed, dev), flush=True)
+        r = run(a.tag, a.arch, seed, a.root, a.out, a.epochs, a.batch, a.width, a.modes, a.plume_beta,
+                a.class_weight, dev)
+        print("  test: plume R2 of gas %.4f, of trapped gas %.4f, accuracy %.4f (majority class %.4f)"
+              % (r["r2_SG_plume"], r["r2_SGDTHY_plume"], r["accuracy"], r["majority_baseline_acc"]), flush=True)
 
 
 if __name__ == "__main__":
